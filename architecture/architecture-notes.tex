@@ -1,0 +1,188 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1.6cm,top=1.5cm,bottom=1.6cm]{geometry}
+\usepackage{graphicx}
+\usepackage{pdflscape}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage[table]{xcolor}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{microtype}
+\usepackage[colorlinks=true,linkcolor=azblue,urlcolor=azblue]{hyperref}
+
+\definecolor{azblue}{HTML}{0B5CD5}
+\definecolor{rowgrey}{HTML}{F3F6FA}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\titleformat{\section}{\large\bfseries\color{azblue}}{\thesection}{0.6em}{}
+\titlespacing*{\section}{0pt}{8pt}{4pt}
+\setlist{nosep,leftmargin=1.2em}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3pt}
+\renewcommand{\arraystretch}{1.18}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small NovaCorp ERP on Azure --- Architecture Notes}
+\rhead{\small TheByteForce $\cdot$ CloudSpace v2.0}
+\cfoot{\small \thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\newcommand{\badge}[1]{\textbf{\textcolor{azblue}{(#1)}}}
+
+\begin{document}
+
+% ------------------------------------------------------------------ diagram page
+\begin{landscape}
+\thispagestyle{empty}
+\begin{center}
+\vspace*{-6pt}
+\includegraphics[width=\linewidth,height=0.86\textheight,keepaspectratio]{architecture-diagram.png}\\[4pt]
+\begin{minipage}{0.95\linewidth}\small
+\textbf{Request path:}
+\badge{1} user reaches Azure Front Door (HTTPS, WAF);
+\badge{2} signs in with Microsoft Entra ID (SSO + MFA);
+\badge{3} Front Door forwards over Private Link into the internal Container Apps environment (\texttt{/*} $\rightarrow$ frontend, \texttt{/api/*} $\rightarrow$ api-gateway);
+\badge{4} gateway verifies the JWT issued by identity-service and rate-limits per user in Redis;
+\badge{5} gateway routes to a domain service with trusted tenant/user headers;
+\badge{6} services call each other over REST with circuit breakers;
+\badge{7} each service uses its own database on PostgreSQL Flexible Server;
+\badge{8} domain events are published to Event Hubs (Kafka protocol);
+\badge{9} finance and reporting consume them;
+\badge{10} documents are stored in private Blob Storage.
+Platform flows: \textbf{A} secrets via managed identity, \textbf{B} telemetry, \textbf{C} CI/CD, \textbf{D} disaster recovery.
+Editable source: \texttt{architecture-diagram.drawio}.
+\end{minipage}
+\end{center}
+\end{landscape}
+
+% ------------------------------------------------------------------ 1. decisions
+\section{Top 5 architectural decisions}
+{\small
+\rowcolors{2}{rowgrey}{white}
+\begin{tabularx}{\linewidth}{@{}P{3.4cm}LP{4.1cm}@{}}
+\toprule
+\textbf{Decision} & \textbf{Why it fits NovaCorp} & \textbf{Rejected alternative}\\
+\midrule
+\textbf{1. Azure Container Apps} (VNet-injected, internal, zone-redundant) &
+Runs all 9 existing containers unchanged with no Kubernetes team. KEDA scales on HTTP load and Event Hubs lag, consumers can scale to zero, billing is per second, and revisions give blue/green deploys. &
+\textbf{AKS}: always-on nodes and cluster upkeep. \textbf{App Service}: no event-driven scaling, pays per plan when idle.\\
+\textbf{2. Front Door Premium + WAF + Private Link} as the only public entry &
+Managed OWASP rules (DRS 2.1), bot protection, rate limiting, TLS 1.2+ and edge DDoS absorption in one service. Private Link means the VNet has \textbf{no public IP at all}. &
+\textbf{App Gateway WAF v2}: regional, needs a public IP. \textbf{Front Door Standard}: no managed rules, no Private Link.\\
+\textbf{3. PostgreSQL Flexible Server}, zone-redundant HA, one database per service &
+Data isolation per service without 7 servers. Standby in another AZ fails over automatically (RPO 0). Built-in PgBouncer absorbs connection bursts when apps scale out. The code already uses PostgreSQL + Flyway. &
+\textbf{One server per service}: about 7$\times$ the cost. \textbf{Azure SQL / Cosmos DB}: code and schema rewrites.\\
+\textbf{4. Event Hubs (Kafka endpoint) + Azure Managed Redis} &
+Spring Kafka services connect by configuration only. Auto-inflate adds throughput only at month-end. Redis backs the gateway's per-user rate limiter and a token deny-list. &
+\textbf{Self-managed Kafka}: patching and operations. \textbf{Confluent}: second vendor. \textbf{Service Bus}: rewrite producers/consumers.\\
+\textbf{5. Identity instead of secrets}: Entra ID for users, a managed identity per service, Key Vault, GitHub OIDC &
+Removes every hard-coded secret in the starter repo. Services use Entra tokens for PostgreSQL, Event Hubs, Redis, Storage and Key Vault. CI/CD stores no cloud credentials. &
+\textbf{Passwords in app settings or GitHub Secrets}: they leak and never rotate.\\
+\bottomrule
+\end{tabularx}
+}
+
+\textbf{Supporting choices:} Blob Storage (ZRS) for invoices and reports, with versioning, soft delete, WORM retention and lifecycle tiering; Container Registry Premium for private access and geo-replication; Application Insights + Log Analytics for observability.
+
+% ------------------------------------------------------------------ 2. security
+\section{Threat model and security posture}
+\textbf{Assets:} employee PII (identity DB), credentials and JWTs, the financial ledger (finance DB and its events), supplier invoices (Blob), and the deployment pipeline.
+
+{\small
+\rowcolors{2}{rowgrey}{white}
+\begin{tabularx}{\linewidth}{@{}P{4.2cm}L@{}}
+\toprule
+\textbf{Threat} & \textbf{Control}\\
+\midrule
+Web exploits, bots, credential stuffing, DDoS &
+Front Door WAF in Prevention mode (OWASP DRS 2.1, Bot Manager, per-IP rate limit, geo-filter); per-user rate limit at the gateway; no public IP to flood, so the $\sim$US\$2.9k/month DDoS Network Protection SKU is not needed.\\
+Account takeover, token theft &
+Entra SSO + MFA + Conditional Access (factory-site locations, compliant devices); 15-minute access tokens; JWT signing moves from a shared HS256 secret to \textbf{RS256 with the key in Key Vault}; Redis deny-list for revoked tokens.\\
+Spoofed identity headers, lateral movement &
+Only the gateway is reachable from Front Door; every other service has internal-only ingress. The gateway strips and re-sets \texttt{X-Tenant-Id}/\texttt{X-User-Id}. NSG on every subnet; peer-to-peer TLS inside the environment.\\
+Data exfiltration &
+PostgreSQL, Redis, Event Hubs, Storage, Key Vault and ACR reachable \textbf{only through private endpoints}, public access disabled, Private DNS zones linked; managed-identity authentication; Storage shared keys disabled.\\
+Insider / excessive privilege &
+Least-privilege RBAC per managed identity (e.g.\ finance reads only its own DB); PIM for admin roles; Key Vault and PostgreSQL audit logs in Log Analytics.\\
+Data at rest / in transit &
+AES-256 at rest, customer-managed keys in Key Vault for PostgreSQL and Storage. TLS 1.2+ end to end: Front Door $\rightarrow$ Private Link $\rightarrow$ peer TLS $\rightarrow$ PostgreSQL \texttt{require\_secure\_transport}, Redis TLS, Kafka SASL\_SSL.\\
+Supply chain &
+CodeQL + Dependabot on pull requests, Trivy image scan in CI, Defender for Cloud scans ACR; images pulled only by managed identity (AcrPull).\\
+Ransomware, accidental deletion &
+PostgreSQL point-in-time restore (35 days) + geo-redundant backups; Blob versioning, soft delete and immutability; Key Vault purge protection; resource locks.\\
+\bottomrule
+\end{tabularx}
+}
+
+\textbf{Issues found in the starter repo and how we fix them:}
+\begin{itemize}
+\item \textbf{Hard-coded secrets} (\texttt{JWT\_SECRET}, database passwords in \texttt{docker-compose.yml}, the init script and \texttt{application.yml} defaults) move to Key Vault and are injected at runtime via managed identity.
+\item \textbf{Default admin login} seeded by the identity migration is disabled/rotated at first deploy and replaced by Entra SSO.
+\item \textbf{Gateway actuator}: the \texttt{gateway} endpoint lets any logged-in user change routes; it is turned off by configuration.
+\end{itemize}
+
+% ------------------------------------------------------------------ 3. HA / scaling / FinOps
+\section{High availability, scaling and FinOps}
+{\small
+\rowcolors{2}{rowgrey}{white}
+\begin{tabularx}{\linewidth}{@{}P{3.3cm}LP{2.6cm}@{}}
+\toprule
+\textbf{Failure} & \textbf{How the system survives} & \textbf{RTO / RPO}\\
+\midrule
+Container crash & Liveness/readiness probes restart it; $\ge$2 replicas for critical services; Resilience4j circuit breakers and retries already in the code & seconds / none\\
+Availability Zone outage & Zone-redundant Container Apps; PostgreSQL synchronous standby in another AZ; Event Hubs, Redis, Storage (ZRS), Key Vault, ACR all zone-redundant & $<$2 min / \textbf{0}\\
+Bad deployment & Revisions: send 10\% of traffic first, one-click rollback & $<$1 min\\
+Accidental deletion & Point-in-time restore, Blob versioning and soft delete, resource locks & minutes--1 h\\
+Region outage & Geo-redundant DB backups, ACR geo-replica, RA-GZRS documents; Terraform rebuilds in East Asia; Front Door fails over on health probes & \textbf{4 h / $\le$1 h}\\
+\bottomrule
+\end{tabularx}
+}
+
+\textbf{Month-end spikes:} APIs scale on HTTP concurrency (2 $\rightarrow$ 10 replicas); finance and reporting scale on Event Hubs lag (0 overnight, burst during ledger posting); a KEDA cron rule pre-warms the busiest services on the last 3 business days; Event Hubs auto-inflates from 2 to 6 throughput units; PgBouncer absorbs extra connections so the database is not up-sized.
+
+\textbf{FinOps levers:} consumption billing so idle replicas cost little; nothing sized for peak all month; 1-year PostgreSQL reservation ($\sim$35\% saving); Log Analytics daily cap, 30-day retention and sampling; Blob lifecycle tiering; budgets at 50/80/100\% plus anomaly alerts; every resource tagged by module.
+
+% ------------------------------------------------------------------ 4. cost
+\section{Monthly cost estimate (production, pay-as-you-go, approximate)}
+{\small
+\rowcolors{2}{rowgrey}{white}
+\begin{tabularx}{\linewidth}{@{}P{4.6cm}Lr@{}}
+\toprule
+\textbf{Service} & \textbf{Sizing} & \textbf{US\$/month}\\
+\midrule
+Front Door Premium + WAF & base fee, $\sim$50 GB egress, 20M requests & 350\\
+Container Apps (Consumption) & $\sim$6.5 vCPU / 13 GiB baseline, idle off-hours, month-end burst & 300\\
+PostgreSQL Flexible Server & GP D2ds\_v5, zone-redundant HA, 128 GB, geo-backup & 300\\
+Azure Managed Redis & small, HA & 60\\
+Event Hubs Standard & 2 TU, auto-inflate to 6 & 50\\
+Container Registry Premium & 1 replica & 50\\
+App Insights + Log Analytics & $\sim$1 GB/day with sampling & 90\\
+Private endpoints + Private DNS & 6 endpoints, 7 zones & 50\\
+Blob, Key Vault, Defender, alerts & ZRS 500 GB; selected Defender plans & 55\\
+Document Intelligence (optional AI) & $\sim$5,000 invoice pages & 50\\
+\midrule
+\textbf{Total} & with PostgreSQL reservation + ACA savings plan: $\approx$ 1,050 & \textbf{$\approx$ 1,350}\\
+\bottomrule
+\end{tabularx}
+}
+
+That is about \textbf{US\$0.55--0.70 per employee per month}. Front Door Premium and HA PostgreSQL are the biggest items; we keep both because data protection and availability are hard constraints. Dropping them (Front Door Standard, non-HA database) would cut the bill to $\sim$US\$650 but lose zone failover and expose backends publicly.
+
+\textbf{Optional AI:} supplier invoices pile up at month-end. Azure AI Document Intelligence (prebuilt invoice model, private endpoint, managed identity) extracts supplier, totals and line items when a PDF lands in Blob; procurement-service then auto-matches PO, goods receipt and invoice, and AP clerks review only mismatches ($\sim$US\$10 per 1,000 pages).
+
+% ------------------------------------------------------------------ 5. scope
+\section{What we build live vs.\ design only}
+\begin{itemize}
+\item \textbf{Live slice (Part B):} frontend $\rightarrow$ api-gateway $\rightarrow$ identity-service on Container Apps, private PostgreSQL Flexible Server, Key Vault secrets via managed identity, GitHub Actions CI/CD, App Insights alerts. Exact status is in the README's Built Status Table.
+\item \textbf{Entra ID:} our Azure for Students account cannot configure an Entra tenant for workforce SSO (app registrations, Conditional Access), so the slice keeps identity-service's own login with secrets in Key Vault, and Entra SSO is \textbf{Planned Only}. In production NovaCorp's existing Microsoft 365 / Entra tenant provides it.
+\item \textbf{Designed and costed, not deployed:} Front Door Premium, zone-redundant HA, Event Hubs, Redis and the DR region (event budget).
+\end{itemize}
+
+\end{document}
