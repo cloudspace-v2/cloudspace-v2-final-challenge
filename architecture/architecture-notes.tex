@@ -109,6 +109,8 @@ Spoofed identity headers, lateral movement &
 Only the gateway is reachable from Front Door; every other service has internal-only ingress. The gateway strips and re-sets \texttt{X-Tenant-Id}/\texttt{X-User-Id}. NSG on every subnet; peer-to-peer TLS inside the environment.\\
 Data exfiltration &
 PostgreSQL, Redis, Event Hubs, Storage, Key Vault and ACR reachable \textbf{only through private endpoints}, public access disabled, Private DNS zones linked; managed-identity authentication; Storage shared keys disabled.\\
+Unauthorised use by a logged-in user &
+No public self-registration: workforce users come only from Entra ID, and each user's tenant comes from Entra claims. Entra app roles are enforced at the gateway (per-route role policy) and in each service, so only buyers receive stock and only pricing staff change prices.\\
 Insider / excessive privilege &
 Least-privilege RBAC per managed identity (e.g.\ finance reads only its own DB); PIM for admin roles; Key Vault and PostgreSQL audit logs in Log Analytics.\\
 Data at rest / in transit &
@@ -121,11 +123,12 @@ PostgreSQL point-in-time restore (35 days) + geo-redundant backups; Blob version
 \end{tabularx}
 }
 
-\textbf{Issues found in the starter repo and how we fix them:}
+\textbf{Issues found in the starter repo by our end-to-end tests} (details in Appendix~\ref{app:findings}):
 \begin{itemize}
-\item \textbf{Hard-coded secrets} (\texttt{JWT\_SECRET}, database passwords in \texttt{docker-compose.yml}, the init script and \texttt{application.yml} defaults) move to Key Vault and are injected at runtime via managed identity.
-\item \textbf{Default admin login} seeded by the identity migration is disabled/rotated at first deploy and replaced by Entra SSO.
-\item \textbf{Gateway actuator}: the \texttt{gateway} endpoint lets any logged-in user change routes; it is turned off by configuration.
+\item \textbf{Hard-coded secrets} (\texttt{JWT\_SECRET}, database passwords in \texttt{docker-compose.yml}, the init script and \texttt{application.yml} defaults): \emph{already removed}. They now live in Key Vault and are injected at runtime via managed identity.
+\item \textbf{Open self-registration into one shared tenant}: any new account sees and changes all company data. Fix: Entra-only sign-in with tenant from claims.
+\item \textbf{No role checks in any service}: a basic user can change prices or add stock directly. Fix: role policy at the gateway and in each service.
+\item \textbf{Default admin login} (\texttt{admin}/\texttt{Passw0rd!}) and \textbf{no brute-force protection} on login. Fix: remove the seed, add WAF rate limiting on \texttt{/api/v1/auth/*}, require MFA.
 \end{itemize}
 
 % ------------------------------------------------------------------ 3. HA / scaling / FinOps
@@ -184,5 +187,40 @@ That is about \textbf{US\$0.55--0.70 per employee per month}. Front Door Premium
 \item \textbf{Entra ID:} our Azure for Students account cannot configure an Entra tenant for workforce SSO (app registrations, Conditional Access), so the slice keeps identity-service's own login with secrets in Key Vault, and Entra SSO is \textbf{Planned Only}. In production NovaCorp's existing Microsoft 365 / Entra tenant provides it.
 \item \textbf{Designed and costed, not deployed:} Front Door Premium, zone-redundant HA, Event Hubs, Redis and the DR region (event budget).
 \end{itemize}
+
+% ------------------------------------------------------------------ appendix
+\appendix
+\section{Findings from end-to-end testing}\label{app:findings}
+\textbf{Setup (29 Nov 2026):} we ran the full stack (11 containers) with Docker Compose and drove it through the API gateway with 31 automated API checks plus a browser test of the UI. We also ran the thin-slice stack (PostgreSQL, identity, gateway, frontend) with every secret supplied only as throwaway environment values.
+
+\textbf{Working as designed (all 31 checks passed):}
+\begin{itemize}
+\item \textbf{Gateway auth:} requests without a token, with a forged \texttt{alg=none} token, or with spoofed \texttt{X-Tenant-Id} headers all get 401.
+\item \textbf{Purchasing:} create PO $\rightarrow$ submit $\rightarrow$ receive adds stock (+100).
+\item \textbf{Sales:} an order reserves stock and the price is resolved on the server ($3 \times 12.50 = 37.50$); an order larger than stock is rejected (409).
+\item \textbf{Kafka projections:} reporting and finance update within seconds; ledger and revenue match.
+\item \textbf{Edge behaviour:} the gateway rate limit returns 429 under a 300-request burst; CORS blocks foreign origins (403).
+\item \textbf{UI:} register $\rightarrow$ login $\rightarrow$ dashboard with no console errors.
+\end{itemize}
+
+{\small
+\rowcolors{2}{rowgrey}{white}
+\begin{tabularx}{\linewidth}{@{}P{0.4cm}P{3.6cm}LP{1.6cm}L@{}}
+\toprule
+\textbf{\#} & \textbf{Finding} & \textbf{Evidence} & \textbf{Severity} & \textbf{Fix in our design}\\
+\midrule
+1 & Self-registration into one shared tenant & A brand-new account read another user's item and saw all orders, customers and ledger on the dashboard & High & Disable public \texttt{/register}; Entra ID sign-in only; tenant taken from Entra claims\\
+2 & No role checks anywhere & A \texttt{ROLE\_USER} account changed a price and added 999 units via \texttt{/api/v1/stock/receive}, bypassing purchasing & High & Entra app roles; per-route role policy at the gateway; role checks in services; \texttt{/stock/*} mutations internal-only\\
+3 & Default admin credentials & \texttt{admin}/\texttt{Passw0rd!} from the seed migration logs in (200) & High & Remove the seed; one-time bootstrap admin from Key Vault; Entra SSO\\
+4 & No brute-force protection on login & 40 rapid wrong-password attempts, none throttled (all 401, no 429) & Medium & Front Door WAF rate-limit rule on \texttt{/api/v1/auth/*}; account lockout; MFA\\
+5 & Metrics readable by any user & \texttt{/actuator/prometheus} returns 200 with any user token & Low & Expose only \texttt{health}; metrics go to Azure Monitor\\
+6 & Hard-coded secrets in config & JWT secret and DB passwords in compose, init script, \texttt{application.yml} & High & \textbf{Fixed:} Key Vault + managed identity in Azure; \texttt{.env} locally; random per-run secrets in CI\\
+7 & Removing secret defaults broke the build-time startup optimisation (CDS) & CDS training run failed, so the apps started slower & Low & \textbf{Fixed:} build-time random values for the training run only; identity now starts in 3.3\,s\\
+8 & Health reports DOWN without Redis & Gateway \texttt{/actuator/health} returns 503 when Redis is absent & Info & Probes use \texttt{/actuator/health/readiness}; Redis health check off until Redis is deployed\\
+\bottomrule
+\end{tabularx}
+}
+
+\textit{Checked and not an issue:} \texttt{/actuator/gateway/routes} returns 404, so gateway route management is not exposed.
 
 \end{document}
